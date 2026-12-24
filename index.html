@@ -3,14 +3,15 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Авторизация Google</title>
+    <title>Авторизация Google и Push-уведомления</title>
     <style>
         body { font-family: Arial, sans-serif; margin: 30px; background-color: #f4f7f6; }
         .container { max-width: 450px; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
         input, button { width: 100%; padding: 10px; margin: 6px 0; box-sizing: border-box; border-radius: 4px; border: 1px solid #ccc; }
         button { color: white; border: none; font-weight: bold; cursor: pointer; }
         #saveBtn { background-color: #28a745; }
-        #loginGoogleBtn { background-color: #4285F4; }  /* Google */
+        #loginGoogleBtn { background-color: #4285F4; }
+        #enablePushBtn { background-color: #6f42c1; margin-bottom: 12px; }
         #logoutBtn { background-color: #dc3545; width: auto; padding: 5px 10px; margin: 0; }
         .btn-group { display: flex; gap: 5px; }
         .btn-group button { width: auto; padding: 5px 10px; font-size: 14px; margin: 0; }
@@ -18,7 +19,19 @@
         .delete-btn { background-color: #dc3545; }
         ul { list-style-type: none; padding: 0; margin-top: 20px; }
         li { padding: 10px; background: #f9f9f9; margin-bottom: 8px; border-radius: 4px; display: flex; justify-content: space-between; align-items: center; border-left: 5px solid #007bff; }
+        .status { font-size: 13px; color: #555; margin: 4px 0 12px; word-break: break-all; }
     </style>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "firebase/app": "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js",
+            "firebase/auth": "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js",
+            "firebase/database": "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js",
+            "firebase/messaging": "https://www.gstatic.com/firebasejs/10.12.0/firebase-messaging.js"
+        }
+    }
+    </script>
 </head>
 <body>
 
@@ -36,6 +49,10 @@
             <h2 id="formTitle" style="margin: 0;">Добавить предмет</h2>
             <button id="logoutBtn">Выйти</button>
         </div>
+
+        <button id="enablePushBtn">Включить push-уведомления</button>
+        <div id="pushStatus" class="status">Push-уведомления: не настроены</div>
+
         <input type="text" id="subjectName" placeholder="Название предмета">
         <input type="date" id="subjectDate">
         <button id="saveBtn">Сохранить</button>
@@ -46,9 +63,10 @@
 </div>
 
 <script type="module">
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-    import { getDatabase, ref, push, update, remove, onValue } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
-    import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+    import { initializeApp } from "firebase/app";
+    import { getDatabase, ref, push, set, update, remove, onValue } from "firebase/database";
+    import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "firebase/auth";
+    import { getMessaging, getToken, onMessage, isSupported } from "firebase/messaging";
 
     const firebaseConfig = {
         apiKey: "AIzaSyAJ67EfNDNQcIUE13J7lPrQUc3O-wOLGPs",
@@ -59,6 +77,8 @@
         appId: "1:210320564676:web:9eca0846cbdba83054c491",
         databaseURL: "https://test-nov-6347a-default-rtdb.firebaseio.com"
     };
+
+    const VAPID_KEY = "BHUTciEVqd7Yap8lVip-u6MRAAHvMQnByygt18kC-mO9TTn1LLW84_yFr4AzCK9sQIXt2NGL6PMMqZ4eQ_G7O7I";
 
     const app = initializeApp(firebaseConfig);
     const db = getDatabase(app);
@@ -71,6 +91,8 @@
     const appSection = document.getElementById("appSection");
     const loginGoogleBtn = document.getElementById("loginGoogleBtn");
     const logoutBtn = document.getElementById("logoutBtn");
+    const enablePushBtn = document.getElementById("enablePushBtn");
+    const pushStatus = document.getElementById("pushStatus");
     const nameInput = document.getElementById("subjectName");
     const dateInput = document.getElementById("subjectDate");
     const saveBtn = document.getElementById("saveBtn");
@@ -79,68 +101,256 @@
 
     let editingKey = null;
     let unsubscribeDB = null;
+    let messaging = null;
+    let messagingInitPromise = null;
+    let foregroundUnsubscribe = null;
+    let swRegistrationPromise = null;
+    let currentTokenKey = null;
+    let authEpoch = 0;
 
-    // Вход через Google
-    loginGoogleBtn.addEventListener("click", () => {
-        signInWithPopup(auth, googleProvider).catch(err => alert("Ошибка Google: " + err.message));
+    function toDbKey(token) {
+        return btoa(token).replace(/[.#$/[\]]/g, "_");
+    }
+
+    function getServiceWorkerRegistration() {
+        if (!("serviceWorker" in navigator)) {
+            return Promise.reject(new Error("Service Worker не поддерживается"));
+        }
+        if (!swRegistrationPromise) {
+            swRegistrationPromise = navigator.serviceWorker
+                .register("./firebase-messaging-sw.js", { scope: "./" })
+                .catch((err) => {
+                    swRegistrationPromise = null;
+                    throw err;
+                });
+        }
+        return swRegistrationPromise;
+    }
+
+    async function initMessaging() {
+        if (messaging) return messaging;
+        if (messagingInitPromise) return messagingInitPromise;
+
+        messagingInitPromise = (async () => {
+            const supported = await isSupported();
+            if (!supported) {
+                pushStatus.textContent = "Push-уведомления: не поддерживаются этим браузером";
+                enablePushBtn.disabled = true;
+                return null;
+            }
+
+            messaging = getMessaging(app);
+            if (foregroundUnsubscribe) {
+                foregroundUnsubscribe();
+            }
+
+            foregroundUnsubscribe = onMessage(messaging, async (payload) => {
+                console.log("Получено foreground-сообщение:", payload);
+                const title = payload.notification?.title || payload.data?.title || "Новое уведомление";
+                const body = payload.notification?.body || payload.data?.body || "";
+                const icon = payload.notification?.icon || payload.data?.icon;
+
+                if (Notification.permission === "granted" && "serviceWorker" in navigator) {
+                    try {
+                        const reg = await getServiceWorkerRegistration();
+                        await reg.showNotification(title, { body, icon });
+                        return;
+                    } catch (err) {
+                        console.warn("Не удалось показать системное уведомление:", err);
+                    }
+                }
+                alert(`${title}${body ? "\n" + body : ""}`);
+            });
+
+            return messaging;
+        })().catch((err) => {
+            messagingInitPromise = null;
+            throw err;
+        });
+
+        return messagingInitPromise;
+    }
+
+    async function registerAndSaveToken(user, epoch, askPermission) {
+        const msg = await initMessaging();
+        if (!msg || epoch !== authEpoch || !auth.currentUser) return;
+
+        if (!("Notification" in window)) {
+            pushStatus.textContent = "Push-уведомления: Notification API недоступен";
+            return;
+        }
+
+        let permission = Notification.permission;
+        if (askPermission && permission === "default") {
+            permission = await Notification.requestPermission();
+        }
+
+        if (epoch !== authEpoch || !auth.currentUser) return;
+
+        if (permission !== "granted") {
+            pushStatus.textContent = `Push-уведомления: разрешение не выдано (${permission})`;
+            return;
+        }
+
+        const swRegistration = await getServiceWorkerRegistration();
+        const token = await getToken(msg, {
+            vapidKey: VAPID_KEY,
+            serviceWorkerRegistration: swRegistration
+        });
+
+        if (epoch !== authEpoch || !auth.currentUser) return;
+
+        if (!token) {
+            pushStatus.textContent = "Push-уведомления: не удалось получить токен";
+            return;
+        }
+
+        console.log("Токен устройства:", token);
+        const tokenKey = toDbKey(token);
+        currentTokenKey = tokenKey;
+
+        await set(ref(db, `fcmTokens/${user.uid}/${tokenKey}`), {
+            token,
+            updatedAt: Date.now()
+        });
+
+        if (epoch !== authEpoch || !auth.currentUser) return;
+        pushStatus.textContent = `Push-уведомления активны. Токен: ${token.slice(0, 24)}...`;
+    }
+
+    enablePushBtn.addEventListener("click", async () => {
+        const user = auth.currentUser;
+        if (!user) return;
+        const epoch = authEpoch;
+        enablePushBtn.disabled = true;
+        try {
+            await registerAndSaveToken(user, epoch, true);
+        } catch (err) {
+            console.error("Ошибка активации push:", err);
+            if (epoch === authEpoch) {
+                pushStatus.textContent = "Ошибка push: " + err.message;
+            }
+        } finally {
+            if (epoch === authEpoch && messaging !== null) {
+                enablePushBtn.disabled = false;
+            }
+        }
     });
 
-    logoutBtn.addEventListener("click", () => {
-        signOut(auth).catch(err => console.error(err));
+    loginGoogleBtn.addEventListener("click", async () => {
+        try {
+            await signInWithPopup(auth, googleProvider);
+        } catch (err) {
+            alert("Ошибка Google: " + err.message);
+        }
     });
 
-    // Состояние авторизации
-    onAuthStateChanged(auth, (user) => {
+    logoutBtn.addEventListener("click", async () => {
+        const user = auth.currentUser;
+        const tokenKey = currentTokenKey;
+        authEpoch += 1;
+        stopListeningDB();
+        resetForm();
+
+        try {
+            if (user && tokenKey) {
+                await remove(ref(db, `fcmTokens/${user.uid}/${tokenKey}`)).catch(() => {});
+            }
+            currentTokenKey = null;
+            await signOut(auth);
+        } catch (err) {
+            console.error(err);
+        }
+    });
+
+    onAuthStateChanged(auth, async (user) => {
+        authEpoch += 1;
+        const epoch = authEpoch;
+
         if (user) {
             authSection.style.display = "none";
             appSection.style.display = "block";
             startListeningDB();
+
+            if ("Notification" in window && Notification.permission === "granted") {
+                try {
+                    await registerAndSaveToken(user, epoch, false);
+                } catch (err) {
+                    console.warn("Автообновление токена не удалось:", err);
+                    if (epoch === authEpoch) {
+                        pushStatus.textContent = "Push-уведомления: нажмите кнопку для повтора";
+                    }
+                }
+            } else {
+                pushStatus.textContent = "Push-уведомления: нажмите кнопку для включения";
+            }
         } else {
+            currentTokenKey = null;
             authSection.style.display = "block";
             appSection.style.display = "none";
             stopListeningDB();
+            resetForm();
         }
     });
 
+    function renderEmptyItem(text) {
+        const li = document.createElement("li");
+        li.textContent = text;
+        list.appendChild(li);
+    }
+
     function startListeningDB() {
+        stopListeningDB();
         unsubscribeDB = onValue(subjectsRef, (snapshot) => {
             list.innerHTML = "";
             const data = snapshot.val();
-            if (data) {
-                Object.entries(data).forEach(([key, item]) => {
-                    const li = document.createElement("li");
-                    li.innerHTML = `<span><strong>${item.name}</strong> (${item.date})</span>`;
+            if (!data || typeof data !== "object") {
+                renderEmptyItem("Список пуст");
+                return;
+            }
 
-                    const btnGroup = document.createElement("div");
-                    btnGroup.className = "btn-group";
+            Object.entries(data).forEach(([key, item]) => {
+                if (!item || typeof item !== "object") return;
 
-                    const editBtn = document.createElement("button");
-                    editBtn.textContent = "✎";
-                    editBtn.className = "edit-btn";
-                    editBtn.onclick = () => {
-                        editingKey = key;
-                        nameInput.value = item.name;
-                        dateInput.value = item.date;
-                        saveBtn.textContent = "Изменить";
-                        formTitle.textContent = "Редактирование";
-                    };
+                const li = document.createElement("li");
 
-                    const deleteBtn = document.createElement("button");
-                    deleteBtn.textContent = "🗑";
-                    deleteBtn.className = "delete-btn";
-                    deleteBtn.onclick = () => {
-                        if (confirm("Удалить предмет?")) {
-                            remove(ref(db, `subjects/${key}`));
-                        }
-                    };
+                const span = document.createElement("span");
+                const strong = document.createElement("strong");
+                strong.textContent = item.name ?? "";
+                span.append(strong, ` (${item.date ?? ""})`);
 
-                    btnGroup.appendChild(editBtn);
-                    btnGroup.appendChild(deleteBtn);
-                    li.appendChild(btnGroup);
-                    list.appendChild(li);
-                });
-            } else {
-                list.innerHTML = "<li>Список пуст</li>";
+                const btnGroup = document.createElement("div");
+                btnGroup.className = "btn-group";
+
+                const editBtn = document.createElement("button");
+                editBtn.textContent = "✎";
+                editBtn.className = "edit-btn";
+                editBtn.type = "button";
+                editBtn.onclick = () => {
+                    editingKey = key;
+                    nameInput.value = item.name ?? "";
+                    dateInput.value = item.date ?? "";
+                    saveBtn.textContent = "Изменить";
+                    formTitle.textContent = "Редактирование";
+                };
+
+                const deleteBtn = document.createElement("button");
+                deleteBtn.textContent = "🗑";
+                deleteBtn.className = "delete-btn";
+                deleteBtn.type = "button";
+                deleteBtn.onclick = () => {
+                    if (confirm("Удалить предмет?")) {
+                        remove(ref(db, `subjects/${key}`));
+                    }
+                };
+
+                btnGroup.append(editBtn, deleteBtn);
+                li.append(span, btnGroup);
+                list.appendChild(li);
+            });
+
+            if (!list.children.length) {
+                renderEmptyItem("Список пуст");
             }
         });
     }
@@ -153,16 +363,21 @@
         list.innerHTML = "";
     }
 
-    saveBtn.addEventListener("click", () => {
+    saveBtn.addEventListener("click", async () => {
         const name = nameInput.value.trim();
         const date = dateInput.value;
 
         if (!name || !date) return alert("Заполните поля!");
 
-        if (editingKey) {
-            update(ref(db, `subjects/${editingKey}`), { name, date }).then(() => resetForm());
-        } else {
-            push(subjectsRef, { name, date }).then(() => resetForm());
+        try {
+            if (editingKey) {
+                await update(ref(db, `subjects/${editingKey}`), { name, date });
+            } else {
+                await push(subjectsRef, { name, date });
+            }
+            resetForm();
+        } catch (err) {
+            alert("Ошибка сохранения: " + err.message);
         }
     });
 
